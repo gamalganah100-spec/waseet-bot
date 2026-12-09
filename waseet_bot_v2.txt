@@ -1,0 +1,779 @@
+# -*- coding: utf-8 -*-
+"""
+بوت الوسيط - بوت تليجرام منفصل عن بوت تصميم اللاعبين.
+
+وظيفته: في الجروبات اللي هو أدمن فيها، لما حد يكتب كلمة من الكلمات المفتاحية
+(زي "وسيط" أو "مطلوب ادمن") البوت يرد بقايمة الوسطاء المعتمدين كزراير بتفتح
+يوزر الوسيط على تليجرام.
+
+المالك بس (من الشات الخاص) يقدر يضيف/يشيل وسطاء، ويعدل الكلمات، ويوقف البوت.
+
+مفيش أي مكتبات خارجية: Python 3.11 + المكتبة القياسية بس.
+المتغير الوحيد المطلوب على Railway:  TELEGRAM_BOT_TOKEN
+اختياري: OWNER_USERNAME (افتراضي gemy2008) / OWNER_ID / WASEET_DATA / COOLDOWN_SECONDS
+"""
+
+import json
+import os
+import re
+import sys
+import time
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "2.0"
+
+BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+API_BASE = (os.environ.get("TG_API_BASE") or "https://api.telegram.org").rstrip("/")
+
+
+def _env_int(name, default):
+    try:
+        return int(str(os.environ.get(name, "")).strip())
+    except Exception:
+        return default
+
+
+# ----------------------------- الإعدادات -----------------------------
+
+# القايمة الافتراضية - موجودة في الكود عشان البوت يشتغل حتى لو الملفات اتمسحت
+# بعد أي نشر جديد على Railway.
+DEFAULT_MIDDLEMEN = [
+    {"username": "gamal_pes1", "name": "جمال"},
+    {"username": "gemy2008", "name": "جيمي"},
+]
+
+DEFAULT_TRIGGERS = ["وسيط", "وسطاء", "مطلوب ادمن"]
+
+DEFAULT_COOLDOWN = _env_int("COOLDOWN_SECONDS", 90)  # ثانية بين كل رد ورد في نفس الجروب
+MAX_MIDDLEMEN = 30
+MAX_TRIGGERS = 20
+PENDING_TTL = 300  # ثانية لانتظار رد المالك
+
+
+def _default_data_path():
+    if os.path.isdir("/data"):
+        return "/data/waseet.json"
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "waseet_data.json")
+
+
+DATA_FILE = (os.environ.get("WASEET_DATA") or "").strip() or _default_data_path()
+
+OWNER_USERNAMES = [
+    u.strip().lower().lstrip("@")
+    for u in (os.environ.get("OWNER_USERNAME") or "gemy2008").split(",")
+    if u.strip()
+]
+OWNER_IDS = set(
+    int(x)
+    for x in re.split(r"[,\s]+", (os.environ.get("OWNER_ID") or ""))
+    if x.strip().isdigit()
+)
+
+
+# ----------------------------- الحالة -----------------------------
+
+_lock = threading.RLock()
+_state = {}
+
+
+def _default_state():
+    return {
+        "middlemen": [dict(m) for m in DEFAULT_MIDDLEMEN],
+        "triggers": list(DEFAULT_TRIGGERS),
+        "enabled": True,
+        "cooldown": DEFAULT_COOLDOWN,
+    }
+
+
+def load_state():
+    global _state
+    data = None
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = None
+    except Exception as e:
+        print(f"تحذير: مقدرتش أقرا ملف البيانات ({e}) - هبدأ بالإعدادات الافتراضية", flush=True)
+        data = None
+
+    if not isinstance(data, dict):
+        _state = _default_state()
+        save_state()
+        return
+
+    st = _default_state()
+    mm = data.get("middlemen")
+    if isinstance(mm, list):
+        clean = []
+        for item in mm:
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get("username") or "").strip().lstrip("@")
+            if not u:
+                continue
+            clean.append({"username": u, "name": str(item.get("name") or u).strip() or u})
+        st["middlemen"] = clean[:MAX_MIDDLEMEN]
+    tr = data.get("triggers")
+    if isinstance(tr, list):
+        st["triggers"] = [str(t).strip() for t in tr if str(t).strip()][:MAX_TRIGGERS]
+    if isinstance(data.get("enabled"), bool):
+        st["enabled"] = data["enabled"]
+    cd = data.get("cooldown")
+    if isinstance(cd, int) and cd >= 0:
+        st["cooldown"] = cd
+    _state = st
+
+
+def save_state():
+    with _lock:
+        payload = json.dumps(_state, ensure_ascii=False, indent=1)
+    tmp = DATA_FILE + ".tmp"
+    try:
+        folder = os.path.dirname(DATA_FILE)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, DATA_FILE)
+    except Exception as e:
+        print(f"تحذير: مقدرتش أحفظ البيانات في {DATA_FILE} ({e}) - شغال من غير حفظ", flush=True)
+
+
+def get_state():
+    with _lock:
+        return _state
+
+
+_last_private = {}
+PRIVATE_COOLDOWN = 2
+_last_reply = {}  # chat_id -> timestamp
+_pending = {}  # user_id -> {"action": ..., "ts": ...}
+
+
+# ----------------------------- تيليجرام -----------------------------
+
+def api(method, payload=None, timeout=30):
+    url = f"{API_BASE}/bot{BOT_TOKEN}/{method}"
+    body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json; charset=utf-8"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+        return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return {"ok": False, "description": f"HTTP {e.code}"}
+    except Exception as e:
+        return {"ok": False, "description": f"شبكة: {e}"}
+
+
+def send(chat_id, text, keyboard=None, reply_to=None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if keyboard is not None:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    if reply_to:
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    return api("sendMessage", payload)
+
+
+def edit(chat_id, message_id, text, keyboard=None):
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+               "disable_web_page_preview": True}
+    if keyboard is not None:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    res = api("editMessageText", payload)
+    if not res.get("ok"):
+        return send(chat_id, text, keyboard)
+    return res
+
+
+def answer_cb(cb_id, text=None, alert=False):
+    payload = {"callback_query_id": cb_id}
+    if text:
+        payload["text"] = text
+        payload["show_alert"] = bool(alert)
+    return api("answerCallbackQuery", payload)
+
+
+# ----------------------------- نصوص -----------------------------
+
+AR_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه",
+                        "ؤ": "و", "ئ": "ي", "ـ": "", "ﻻ": "لا"})
+TASHKEEL = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]")
+
+
+def normalize(text):
+    t = (text or "").translate(AR_MAP)
+    t = TASHKEEL.sub("", t)
+    t = t.replace("\u200f", "").replace("\u200e", "")
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def match_trigger(text, triggers):
+    t = normalize(text)
+    if not t:
+        return None
+    for w in triggers:
+        nw = normalize(w)
+        if nw and nw in t:
+            return w
+    return None
+
+
+def clean_username(raw):
+    u = (raw or "").strip()
+    u = u.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "")
+    u = u.split("?")[0].strip().strip("/")
+    u = u.lstrip("@").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", u):
+        return None
+    return u
+
+
+def is_owner(user):
+    if not isinstance(user, dict):
+        return False
+    if user.get("id") in OWNER_IDS:
+        return True
+    uname = (user.get("username") or "").lower()
+    return bool(uname) and uname in OWNER_USERNAMES
+
+
+def list_keyboard(middlemen):
+    rows, row = [], []
+    for m in middlemen:
+        label = f"💬 {m['name']} (@{m['username']})"
+        btn = {"text": label[:64], "url": f"https://t.me/{m['username']}"}
+        row.append(btn)
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def list_text(middlemen):
+    lines = ["🛡️ الوسطاء المعتمدين", ""]
+    for i, m in enumerate(middlemen, 1):
+        lines.append(f"{i}. {m['name']} — @{m['username']}")
+    lines += [
+        "",
+        "دوس على زرار الوسيط اللي تحبه وكلّمه على طول.",
+        "⚠️ متتعاملش مع أي حد مش في القايمة، واتأكد من اليوزر قبل أي تحويل.",
+    ]
+    return "\n".join(lines)
+
+
+def panel_text():
+    st = get_state()
+    onoff = "شغّال ✅" if st["enabled"] else "متوقف ⛔️"
+    words = "، ".join(st["triggers"]) if st["triggers"] else "مفيش"
+    return (
+        "⚙️ لوحة تحكم بوت الوسيط\n\n"
+        f"الحالة: {onoff}\n"
+        f"عدد الوسطاء: {len(st['middlemen'])}\n"
+        f"الكلمات: {words}\n"
+        f"المدة بين الردود: {st['cooldown']} ثانية\n\n"
+        "اختار من الزراير تحت."
+    )
+
+
+def panel_keyboard():
+    st = get_state()
+    toggle = "⛔️ وقّف البوت" if st["enabled"] else "▶️ شغّل البوت"
+    return [
+        [{"text": "➕ ضيف وسيط", "callback_data": "p:add"},
+         {"text": "➖ شيل وسيط", "callback_data": "p:del"}],
+        [{"text": "✏️ الكلمات المفتاحية", "callback_data": "p:words"}],
+        [{"text": "📋 القايمة", "callback_data": "p:list"},
+         {"text": "⏱ المدة بين الردود", "callback_data": "p:cd"}],
+        [{"text": toggle, "callback_data": "p:toggle"}],
+    ]
+
+
+# ----------------------------- الأوامر -----------------------------
+
+HELP_OWNER = (
+    "أوامر المالك:\n"
+    "/panel — لوحة التحكم بالزراير\n"
+    "/list — قايمة الوسطاء\n"
+    "/add @username الاسم — ضيف وسيط\n"
+    "/del @username — شيل وسيط\n"
+    "/words — الكلمات المفتاحية\n"
+    "/addword كلمة — ضيف كلمة\n"
+    "/delword كلمة — شيل كلمة\n"
+    "/cooldown 90 — المدة بين الردود\n"
+    "/on و /off — تشغيل وإيقاف\n"
+    "/id — آيديك واليوزر اللي البوت شايفه"
+)
+
+
+def handle_owner_command(msg, text):
+    chat_id = msg["chat"]["id"]
+    parts = text.split()
+    cmd = parts[0].split("@")[0].lower()
+    args = parts[1:]
+    st = get_state()
+
+    if cmd in ("/start", "/panel", "/help"):
+        send(chat_id, panel_text(), panel_keyboard())
+        return
+    if cmd == "/id":
+        send(chat_id, f"آيديك: {msg['from']['id']}\nآيدي الشات: {chat_id}")
+        return
+    if cmd == "/list":
+        if st["middlemen"]:
+            send(chat_id, list_text(st["middlemen"]), list_keyboard(st["middlemen"]))
+        else:
+            send(chat_id, "مفيش وسطاء لسه. ضيف واحد بـ /add @username الاسم")
+        return
+    if cmd == "/words":
+        send(chat_id, "الكلمات المفتاحية:\n" + ("\n".join("• " + w for w in st["triggers"]) or "مفيش"))
+        return
+    if cmd == "/on":
+        st["enabled"] = True
+        save_state()
+        send(chat_id, "تمام، البوت شغّال ✅")
+        return
+    if cmd == "/off":
+        st["enabled"] = False
+        save_state()
+        send(chat_id, "تمام، البوت اتوقف ⛔️ (مش هيرد في الجروبات)")
+        return
+    if cmd == "/cooldown":
+        if not args or not args[0].isdigit():
+            send(chat_id, "اكتب: /cooldown 90 (بالثواني)")
+            return
+        st["cooldown"] = max(0, min(3600, int(args[0])))
+        save_state()
+        send(chat_id, f"المدة بين الردود بقت {st['cooldown']} ثانية.")
+        return
+    if cmd == "/add":
+        if not args:
+            send(chat_id, "اكتب: /add @username الاسم")
+            return
+        u = clean_username(args[0])
+        if not u:
+            send(chat_id, "اليوزر مش صح. اكتبه زي كده: /add @gamal_pes1 جمال")
+            return
+        if any(m["username"].lower() == u.lower() for m in st["middlemen"]):
+            send(chat_id, f"@{u} موجود في القايمة أصلاً.")
+            return
+        if len(st["middlemen"]) >= MAX_MIDDLEMEN:
+            send(chat_id, f"القايمة كاملة ({MAX_MIDDLEMEN}). شيل واحد الأول.")
+            return
+        name = " ".join(args[1:]).strip() or u
+        st["middlemen"].append({"username": u, "name": name})
+        save_state()
+        send(chat_id, f"تم ضيف @{u} ({name}) ✅", panel_keyboard())
+        return
+    if cmd == "/del":
+        if not args:
+            send(chat_id, "اكتب: /del @username")
+            return
+        u = clean_username(args[0])
+        before = len(st["middlemen"])
+        st["middlemen"] = [m for m in st["middlemen"] if m["username"].lower() != (u or "").lower()]
+        if len(st["middlemen"]) == before:
+            send(chat_id, f"مفيش وسيط باليوزر @{u}.")
+            return
+        save_state()
+        send(chat_id, f"تم شيل @{u} ✅", panel_keyboard())
+        return
+    if cmd == "/addword":
+        w = " ".join(args).strip()
+        if not w:
+            send(chat_id, "اكتب: /addword مطلوب ادمن")
+            return
+        if len(st["triggers"]) >= MAX_TRIGGERS:
+            send(chat_id, f"الكلمات وصلت الحد ({MAX_TRIGGERS}).")
+            return
+        if normalize(w) in [normalize(x) for x in st["triggers"]]:
+            send(chat_id, "الكلمة موجودة أصلاً.")
+            return
+        st["triggers"].append(w)
+        save_state()
+        send(chat_id, f"تم ضيف الكلمة: «{w}» ✅")
+        return
+    if cmd == "/delword":
+        w = " ".join(args).strip()
+        if not w:
+            send(chat_id, "اكتب: /delword كلمة")
+            return
+        nw = normalize(w)
+        before = len(st["triggers"])
+        st["triggers"] = [x for x in st["triggers"] if normalize(x) != nw]
+        if len(st["triggers"]) == before:
+            send(chat_id, "الكلمة مش موجودة.")
+            return
+        save_state()
+        send(chat_id, f"تم شيل الكلمة: «{w}» ✅")
+        return
+
+    send(chat_id, "مش فاهم الأمر ده.\n\n" + HELP_OWNER)
+
+
+def handle_owner_pending(msg, text):
+    """رد المالك على سؤال من الزراير."""
+    uid = msg["from"]["id"]
+    chat_id = msg["chat"]["id"]
+    st = get_state()
+    pend = _pending.get(uid)
+    if not pend or time.time() - pend["ts"] > PENDING_TTL:
+        _pending.pop(uid, None)
+        return False
+    action = pend["action"]
+
+    if text.strip() in ("/cancel", "الغاء", "إلغاء", "الغاء."):
+        _pending.pop(uid, None)
+        send(chat_id, "اتلغى.", panel_keyboard())
+        return True
+
+    if action == "add_mm":
+        bits = text.split()
+        u = clean_username(bits[0]) if bits else None
+        if not u:
+            send(chat_id, "مش لاقي يوزر صح. ابعت اليوزر لوحده زي: @gamal_pes1 (أو /cancel)")
+            return True
+        if any(m["username"].lower() == u.lower() for m in st["middlemen"]):
+            send(chat_id, f"@{u} موجود أصلاً في القايمة.")
+            _pending.pop(uid, None)
+            return True
+        if len(st["middlemen"]) >= MAX_MIDDLEMEN:
+            send(chat_id, f"القايمة كاملة ({MAX_MIDDLEMEN}). شيل واحد الأول.")
+            _pending.pop(uid, None)
+            return True
+        name = " ".join(bits[1:]).strip() or u
+        st["middlemen"].append({"username": u, "name": name})
+        save_state()
+        _pending.pop(uid, None)
+        send(chat_id, f"تم ضيف @{u} ({name}) ✅", panel_keyboard())
+        return True
+
+    if action == "add_word":
+        w = text.strip()
+        if not w:
+            return True
+        if normalize(w) in [normalize(x) for x in st["triggers"]]:
+            send(chat_id, "الكلمة موجودة أصلاً.")
+            _pending.pop(uid, None)
+            return True
+        if len(st["triggers"]) >= MAX_TRIGGERS:
+            send(chat_id, f"الكلمات وصلت الحد ({MAX_TRIGGERS}).")
+            _pending.pop(uid, None)
+            return True
+        st["triggers"].append(w)
+        save_state()
+        _pending.pop(uid, None)
+        send(chat_id, f"تم ضيف الكلمة: «{w}» ✅", panel_keyboard())
+        return True
+
+    if action == "set_cooldown":
+        if not text.strip().isdigit():
+            send(chat_id, "ابعت رقم بالثواني (زي 90) أو /cancel")
+            return True
+        st["cooldown"] = max(0, min(3600, int(text.strip())))
+        save_state()
+        _pending.pop(uid, None)
+        send(chat_id, f"المدة بين الردود بقت {st['cooldown']} ثانية.", panel_keyboard())
+        return True
+
+    _pending.pop(uid, None)
+    return False
+
+
+def handle_group_message(msg):
+    text = msg.get("text") or ""
+    st = get_state()
+    if not st["enabled"]:
+        return
+    chat_id = msg["chat"]["id"]
+
+    cmd = text.split()[0].split("@")[0].lower() if text.split() else ""
+    if cmd == "/waseet":
+        if st["middlemen"]:
+            send(chat_id, list_text(st["middlemen"]), list_keyboard(st["middlemen"]),
+                 reply_to=msg["message_id"])
+        else:
+            send(chat_id, "مفيش وسطاء معتمدين حاليًا.", reply_to=msg["message_id"])
+        return
+
+    if not st["triggers"]:
+        return
+    hit = match_trigger(text, st["triggers"])
+    if not hit:
+        return
+
+    cd = st["cooldown"]
+    now = time.time()
+    if cd and now - _last_reply.get(chat_id, 0) < cd:
+        return
+    _last_reply[chat_id] = now
+
+    if not st["middlemen"]:
+        send(chat_id, "مفيش وسطاء معتمدين حاليًا، استنى شوية.", reply_to=msg["message_id"])
+        return
+    send(chat_id, list_text(st["middlemen"]), list_keyboard(st["middlemen"]),
+         reply_to=msg["message_id"])
+
+
+def handle_callback(cb):
+    user = cb.get("from") or {}
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    data = cb.get("data") or ""
+    st = get_state()
+
+    if not is_owner(user):
+        answer_cb(cb["id"], "الأزرار دي للمالك بس.", alert=True)
+        return
+    if not chat_id:
+        answer_cb(cb["id"])
+        return
+
+    if data == "p:home" or data == "p:refresh":
+        answer_cb(cb["id"])
+        edit(chat_id, message_id, panel_text(), panel_keyboard())
+        return
+
+    if data == "p:add":
+        _pending[user["id"]] = {"action": "add_mm", "ts": time.time()}
+        answer_cb(cb["id"])
+        send(chat_id, "ابعت يوزر الوسيط (وممكن الاسم بعده).\nمثال: @gamal_pes1 جمال\n\n(/cancel للإلغاء)")
+        return
+
+    if data == "p:del":
+        answer_cb(cb["id"])
+        if not st["middlemen"]:
+            send(chat_id, "القايمة فاضية أصلاً.")
+            return
+        rows = [[{"text": f"🗑 {m['name']} (@{m['username']})"[:60],
+                  "callback_data": "p:delok:" + m["username"][:24]}]
+                for m in st["middlemen"]]
+        rows.append([{"text": "🔙 رجوع", "callback_data": "p:home"}])
+        send(chat_id, "اختار الوسيط اللي تحب تشيله:", rows)
+        return
+
+    if data.startswith("p:delok:"):
+        u = data.split(":", 2)[2]
+        before = len(st["middlemen"])
+        st["middlemen"] = [m for m in st["middlemen"] if m["username"].lower() != u.lower()]
+        answer_cb(cb["id"], "اتشال" if len(st["middlemen"]) != before else "مش موجود")
+        save_state()
+        edit(chat_id, message_id, panel_text(), panel_keyboard())
+        return
+
+    if data == "p:words":
+        answer_cb(cb["id"])
+        rows = [[{"text": f"❌ {w}"[:60], "callback_data": "p:worddel:" + str(i)}]
+                for i, w in enumerate(st["triggers"])]
+        rows.append([{"text": "➕ ضيف كلمة", "callback_data": "p:wordadd"}])
+        rows.append([{"text": "🔙 رجوع", "callback_data": "p:home"}])
+        body = "الكلمات المفتاحية دلوقتي:\n" + ("\n".join("• " + w for w in st["triggers"]) or "مفيش")
+        body += "\n\nدوس على كلمة تشيلها، أو ضيف كلمة جديدة."
+        edit(chat_id, message_id, body, rows)
+        return
+
+    if data == "p:wordadd":
+        _pending[user["id"]] = {"action": "add_word", "ts": time.time()}
+        answer_cb(cb["id"])
+        send(chat_id, "ابعت الكلمة اللي تحب البوت يرد عليها.\nمثال: مطلوب ادمن\n\n(/cancel للإلغاء)")
+        return
+
+    if data.startswith("p:worddel:"):
+        try:
+            idx = int(data.split(":", 2)[2])
+        except Exception:
+            idx = -1
+        if 0 <= idx < len(st["triggers"]):
+            gone = st["triggers"].pop(idx)
+            save_state()
+            answer_cb(cb["id"], f"اتشالت: {gone}")
+        else:
+            answer_cb(cb["id"], "مش موجودة")
+        edit(chat_id, message_id, panel_text(), panel_keyboard())
+        return
+
+    if data == "p:list":
+        answer_cb(cb["id"])
+        if st["middlemen"]:
+            send(chat_id, list_text(st["middlemen"]), list_keyboard(st["middlemen"]))
+        else:
+            send(chat_id, "القايمة فاضية.")
+        return
+
+    if data == "p:cd":
+        _pending[user["id"]] = {"action": "set_cooldown", "ts": time.time()}
+        answer_cb(cb["id"])
+        send(chat_id, f"المدة الحالية {st['cooldown']} ثانية.\nابعت الرقم الجديد بالثواني (مثال: 90)\n\n(/cancel للإلغاء)")
+        return
+
+    if data == "p:toggle":
+        st["enabled"] = not st["enabled"]
+        save_state()
+        answer_cb(cb["id"], "شغّال ✅" if st["enabled"] else "اتوقف ⛔️")
+        edit(chat_id, message_id, panel_text(), panel_keyboard())
+        return
+
+    answer_cb(cb["id"])
+
+
+# ----------------------------- التوجيه -----------------------------
+
+def handle_update(upd):
+    if "callback_query" in upd:
+        handle_callback(upd["callback_query"])
+        return
+
+    if "my_chat_member" in upd:
+        mcm = upd["my_chat_member"]
+        chat = mcm.get("chat") or {}
+        status = (mcm.get("new_chat_member") or {}).get("status")
+        if chat.get("type") in ("group", "supergroup") and status in ("member", "administrator"):
+            send(chat["id"],
+                 "أهلًا 👋 أنا بوت الوسيط.\n"
+                 "لما حد يكتب «وسيط» أو «مطلوب ادمن» برد بقايمة الوسطاء المعتمدين.\n"
+                 "خلي حد يكتب الكلمة وأنا أرد.")
+        return
+
+    msg = upd.get("message")
+    if not msg:
+        return
+    if (msg.get("from") or {}).get("is_bot"):
+        return
+    text = msg.get("text") or ""
+    chat = msg.get("chat") or {}
+    ctype = chat.get("type")
+
+    if ctype in ("group", "supergroup"):
+        handle_group_message(msg)
+        return
+
+    if ctype == "private":
+        owner = is_owner(msg.get("from"))
+        if owner and text.strip() and handle_owner_pending(msg, text):
+            return
+        cid = chat.get("id")
+        first = text.split()[0].split("@")[0].lower() if text.split() else ""
+        frm = msg.get("from") or {}
+        if first == "/id":
+            uname = frm.get("username")
+            send(cid, "آيديك: %s\nاليوزر اللي البوت شايفه: %s\nمالك؟ %s" % (
+                frm.get("id"), ("@" + uname) if uname else "مفيش (حسابك من غير يوزر)",
+                "أيوه ✅" if owner else "لأ"))
+            print("طلب /id من id=%s username=%s owner=%s" % (frm.get("id"), uname, owner), flush=True)
+            return
+        if not owner and first in ("/panel", "/help", "/add", "/del", "/list", "/words",
+                                   "/addword", "/delword", "/cooldown", "/on", "/off"):
+            print("محاولة أمر مالك من id=%s username=%s" % (frm.get("id"), frm.get("username")), flush=True)
+            send(cid, "الأمر ده للمالك بس 🔒\nلو إنت المالك ابعت /id وشوف اليوزر أو الآيدي، "
+                      "وضيفه في Railway في متغير OWNER_USERNAME أو OWNER_ID.\n"
+                      "ولو عايز الوسطاء اكتب «وسيط» أو دوس /start.")
+            return
+        st = get_state()
+        wants_list = (first in ("/start", "/waseet") or
+                      bool(st["triggers"] and match_trigger(text, st["triggers"])))
+        if owner and first in ("/panel", "/help"):
+            wants_list = False
+        elif owner and first.startswith("/") and first not in ("/start", "/waseet"):
+            handle_owner_command(msg, text)
+            return
+        if wants_list:
+            now = time.time()
+            if now - _last_private.get(cid, 0) < PRIVATE_COOLDOWN:
+                return
+            _last_private[cid] = now
+            if st["middlemen"] and st["enabled"]:
+                send(cid, list_text(st["middlemen"]), list_keyboard(st["middlemen"]))
+            else:
+                send(cid, "مفيش وسطاء معتمدين حاليًا، حاول بعد شوية.")
+            if owner and first == "/start":
+                send(cid, "لوحة التحكم: اكتب /panel")
+            return
+        if owner:
+            if first.startswith("/") or not text.strip():
+                handle_owner_command(msg, text or "/panel")
+            else:
+                send(cid, panel_text(), panel_keyboard())
+            return
+        send(cid, "اكتب «وسيط» أو دوس /start وهجيبلك قايمة الوسطاء المعتمدين.")
+
+
+def setup_commands():
+    api("setMyCommands", {"commands": [
+        {"command": "waseet", "description": "قايمة الوسطاء المعتمدين"},
+        {"command": "help", "description": "مساعدة"},
+    ], "scope": {"type": "all_group_chats"}})
+    api("setMyCommands", {"commands": [
+        {"command": "panel", "description": "لوحة التحكم"},
+        {"command": "list", "description": "قايمة الوسطاء"},
+        {"command": "help", "description": "مساعدة"},
+    ]})
+
+
+def main():
+    if not BOT_TOKEN:
+        print("خطأ: متغير TELEGRAM_BOT_TOKEN مش موجود. "
+              "ضيفه في Railway > Variables (القيمة توكن البوت من BotFather).", flush=True)
+        sys.exit(1)
+
+    print(f"بوت الوسيط — نسخة {VERSION}", flush=True)
+    print(f"ملف البيانات: {DATA_FILE}", flush=True)
+    load_state()
+    st = get_state()
+    print(f"وسطاء: {len(st['middlemen'])} | كلمات: {st['triggers']} | "
+          f"شغّال: {st['enabled']} | cooldown: {st['cooldown']}s", flush=True)
+
+    me = api("getMe", timeout=20)
+    if not me.get("ok"):
+        print(f"خطأ في التوكن: {me.get('description')}", flush=True)
+        sys.exit(1)
+    print(f"متصل كـ @{(me.get('result') or {}).get('username')}", flush=True)
+    setup_commands()
+
+    offset = None
+    while True:
+        payload = {"timeout": 25,
+                   "allowed_updates": ["message", "callback_query", "my_chat_member"]}
+        if offset is not None:
+            payload["offset"] = offset
+        started = time.time()
+        res = api("getUpdates", payload, timeout=45)
+        if not res.get("ok"):
+            desc = str(res.get("description") or "")
+            if "409" in desc or "terminated by other" in desc.lower():
+                print("تحذير: فيه نسخة تانية من البوت شغالة بنفس التوكن (409 Conflict). "
+                      "اقفل الخدمة الزيادة في Railway.", flush=True)
+            else:
+                print(f"getUpdates فشل: {desc}", flush=True)
+            time.sleep(3)
+            continue
+        updates = res.get("result") or []
+        for upd in updates:
+            offset = int(upd.get("update_id", 0)) + 1
+            try:
+                handle_update(upd)
+            except Exception as e:
+                print(f"خطأ في معالجة تحديث: {e!r}", flush=True)
+        # لو السيرفر رجّع فاضي على طول (من غير انتظار) نستنى شوية
+        # عشان البوت مايلفّش على الفاضي ويستهلك الشبكة.
+        if not updates and time.time() - started < 1.0:
+            time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    main()
